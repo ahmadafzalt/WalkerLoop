@@ -1,0 +1,19 @@
+# API
+fastapi>=0.115,<0.116
+uvicorn[standard]>=0.30,<0.31
+pydantic>=2.7,<3
+
+# Database
+sqlalchemy>=2.0,<2.1
+psycopg2-binary>=2.9,<3
+geoalchemy2>=0.15,<0.16
+
+# Geoprocessing
+geopandas>=1.0,<1.1
+shapely>=2.0,<3
+pandas>=2.2,<3
+numpy>=1.26,<3
+osmnx>=2.0,<2.1
+networkx>=3.2,<4
+requests>=2.32,<3
+rasterio>=1.4,<2
