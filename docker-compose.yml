@@ -1,0 +1,92 @@
+services:
+  db:
+    # PostgreSQL 16 + PostGIS 3.4. The official postgis/postgis:16-3.4 image is
+    # amd64-only; this multi-arch build of the same release runs natively on
+    # Apple Silicon. Swap back to postgis/postgis:16-3.4 on x86 hosts if preferred.
+    image: ${POSTGIS_IMAGE:-imresamu/postgis:16-3.4}
+    container_name: kw_navigator_db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-navigator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-navigator}
+      POSTGRES_DB: ${POSTGRES_DB:-navigator}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-navigator} -d ${POSTGRES_DB:-navigator}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: kw_navigator_api
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-navigator}:${POSTGRES_PASSWORD:-navigator}@db:5432/${POSTGRES_DB:-navigator}
+      FRONTEND_ORIGIN: http://localhost:3000
+      # Bind mounts under Colima / Docker Desktop do not emit inotify events;
+      # polling keeps `--reload` working when app/ changes on the host.
+      WATCHFILES_FORCE_POLLING: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/app:/app/app:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # One-shot loader. Not started by a plain `docker compose up`.
+  # Run:  docker compose --profile etl run --rm etl
+  etl:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: kw_navigator_etl
+    profiles: ["etl"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-navigator}:${POSTGRES_PASSWORD:-navigator}@db:5432/${POSTGRES_DB:-navigator}
+      ETL_SKIP_OSM: ${ETL_SKIP_OSM:-0}
+      ETL_SKIP_LAYERS: ${ETL_SKIP_LAYERS:-0}
+      ETL_SKIP_WEIGHTS: ${ETL_SKIP_WEIGHTS:-0}
+      ETL_LAYERS: ${ETL_LAYERS:-}
+      ETL_WEIGHT_STAGES: ${ETL_WEIGHT_STAGES:-}
+      STREETLIGHT_DIR: /app/data/streetlight
+      STREETLIGHT_VOLUME_SCALE: ${STREETLIGHT_VOLUME_SCALE:-1.0}
+      SENTINEL_DIR: /app/data/sentinel
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./data:/app/data:ro
+      - ./data/sentinel:/app/data/sentinel
+      - osm_cache:/app/cache
+    depends_on:
+      db:
+        condition: service_healthy
+    command: python scripts/etl_pipeline.py
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: kw_navigator_web
+    environment:
+      NEXT_PUBLIC_MAPBOX_TOKEN: ${NEXT_PUBLIC_MAPBOX_TOKEN}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      # Same reason as the backend: poll for changes on the bind mount.
+      WATCHPACK_POLLING: "true"
+      CHOKIDAR_USEPOLLING: "true"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  osm_cache:

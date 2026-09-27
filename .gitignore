@@ -1,0 +1,14 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+cache/
+node_modules/
+.next/
+frontend/.env.local
+# licensed StreetLight exports stay local
+data/streetlight/*
+!data/streetlight/README.md
+data/sentinel/*
+!data/sentinel/README.md
+!data/sentinel/*metadata.json
