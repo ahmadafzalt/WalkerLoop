@@ -1,0 +1,21 @@
+{
+  "stac_id": "S2B_T17TNJ_20250704T161316_L2A",
+  "collection": "sentinel-2-c1-l2a",
+  "catalog": "https://earth-search.aws.element84.com/v1/search",
+  "datetime": "2025-07-04T16:21:18.797000Z",
+  "cloud_cover": 0.465908,
+  "mgrs_tile": "MGRS-17TNJ",
+  "bbox_wgs84": [
+    -80.62,
+    43.36,
+    -80.4,
+    43.55
+  ],
+  "bands": [
+    "B04 red",
+    "B08 nir",
+    "SCL"
+  ],
+  "index": "NDVI = (B08-B04)/(B08+B04), SCL-masked",
+  "fetched_at": "2026-09-27T18:09:03.653526+00:00"
+}
