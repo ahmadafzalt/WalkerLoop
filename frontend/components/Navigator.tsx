@@ -11,6 +11,8 @@ const RouteMap = dynamic(() => import("./RouteMap"), { ssr: false });
 
 const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN ?? "";
 
+const DEBOUNCE_MS = 350;
+
 export default function Navigator() {
   const [distanceKm, setDistanceKm] = useState(5);
   const [shade, setShade] = useState(0.7);
@@ -22,6 +24,7 @@ export default function Navigator() {
   const [error, setError] = useState<string | null>(null);
   const [mapError, setMapError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const routedStartRef = useRef<StartPoint | null>(null);
 
   const fetchRoute = useCallback(
     async (point: StartPoint) => {
@@ -54,19 +57,17 @@ export default function Navigator() {
     [distanceKm, shade, trail, crowd]
   );
 
-  const handleMapClick = useCallback(
-    (lng: number, lat: number) => {
-      const point = { lng, lat };
-      setStart(point);
-      void fetchRoute(point);
-    },
-    [fetchRoute]
-  );
+  const handleMapClick = useCallback((lng: number, lat: number) => setStart({ lng, lat }), []);
 
-  // Re-route when the pin exists and any control changes (debounced).
+  // The only place a route is requested: at once for a new pin, debounced when
+  // a control changes under an existing one.
   useEffect(() => {
     if (!start) return;
-    const id = window.setTimeout(() => void fetchRoute(start), 350);
+    const delay = routedStartRef.current === start ? DEBOUNCE_MS : 0;
+    const id = window.setTimeout(() => {
+      routedStartRef.current = start;
+      void fetchRoute(start);
+    }, delay);
     return () => window.clearTimeout(id);
     // fetchRoute changes identity whenever a control changes.
   }, [fetchRoute, start]);

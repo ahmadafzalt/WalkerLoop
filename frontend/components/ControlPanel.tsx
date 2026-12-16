@@ -140,14 +140,7 @@ export default function ControlPanel({
               max={MAX_KM}
               step={STEP_KM}
               value={draft ?? distanceKm}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setDraft(raw);
-                const v = Number(raw);
-                if (raw !== "" && Number.isFinite(v) && v >= MIN_KM && v <= MAX_KM) {
-                  onDistanceChange(clampKm(v));
-                }
-              }}
+              onChange={(e) => setDraft(e.target.value)}
               onBlur={commitDraft}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
