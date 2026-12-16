@@ -25,6 +25,24 @@ EDGE_SQL = """
 """
 
 
+def orient(
+    coords: list[tuple[float, float]], u_xy: tuple[float, float], v_xy: tuple[float, float]
+) -> list[tuple[float, float]]:
+    """Return `coords` running from node u to node v.
+
+    osmnx's to_undirected() lists an edge as (u, v) but may keep the geometry
+    of the (v, u) twin, so the row order says nothing about the line direction.
+    Drawing such a line as u -> v makes the route double back on every edge.
+    """
+
+    def d2(a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+
+    forward = d2(coords[0], u_xy) + d2(coords[-1], v_xy)
+    backward = d2(coords[0], v_xy) + d2(coords[-1], u_xy)
+    return coords if forward <= backward else coords[::-1]
+
+
 class RouteGraph:
     """Undirected simple graph.
 
@@ -73,6 +91,11 @@ class RouteGraph:
                 water = row.water_proximity_m
                 winter = row.winter_maintained
                 ped = row.pedestrian_volume
+                nu, nv = G.nodes[u], G.nodes[v]
+                coords = orient(
+                    [(float(x), float(y)) for x, y in np.asarray(geom.coords)],
+                    (nu["x"], nu["y"]), (nv["x"], nv["y"]),
+                )
                 G.add_edge(
                     u, v,
                     id=int(row.id),
@@ -86,7 +109,7 @@ class RouteGraph:
                     winter=None if winter is None or pd.isna(winter) else bool(winter),
                     crowd=float(row.crowd_index or 0.0),
                     ped=None if ped is None or pd.isna(ped) else float(ped),
-                    coords=[(float(x), float(y)) for x, y in np.asarray(geom.coords)],
+                    coords=coords,  # always u -> v
                 )
 
         # Bridges are edges whose removal disconnects the graph: driveways,
