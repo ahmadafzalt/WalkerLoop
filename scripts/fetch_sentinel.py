@@ -19,6 +19,10 @@ import requests
 
 LOG = logging.getLogger("etl.sentinel")
 
+# An edge counts as surveyed when LiDAR canopy lies this close to it. The convex
+# hull alone also spans ground the survey never covered.
+LIDAR_NEAR_M = 100
+
 STAC_SEARCH = "https://earth-search.aws.element84.com/v1/search"
 COLLECTION = "sentinel-2-c1-l2a"
 # Kitchener + Waterloo urban area (WGS84).
@@ -258,15 +262,22 @@ def sample_edges(engine, tif_path: Path) -> None:
     from sqlalchemy import text
 
     with engine.connect() as conn:
-        cal_rows = conn.execute(text("""
+        # Bare streets belong in the fit. Leaving them out teaches it that every
+        # street has some canopy, and it then reports shade where there is none.
+        cal_rows = conn.execute(text(f"""
             WITH hull AS (
-                SELECT ST_ConvexHull(ST_Collect(ST_Transform(geom, 26917))) g
+                SELECT ST_ConvexHull(ST_Collect(geom)) g
                   FROM canopy WHERE source = 'kitchener_canopy_2019'
             )
             SELECT e.id, e.canopy_pct
-              FROM edges e, hull
-             WHERE ST_Within(ST_Transform(e.geom, 26917), hull.g)
-               AND e.canopy_pct > 0.02
+              FROM edges e
+              JOIN edges_utm eu ON eu.id = e.id
+              JOIN hull ON ST_Within(eu.geom, hull.g)
+             WHERE EXISTS (
+                SELECT 1 FROM canopy c
+                 WHERE c.source = 'kitchener_canopy_2019'
+                   AND ST_DWithin(eu.geom, c.geom, {LIDAR_NEAR_M})
+             )
         """)).fetchall()
     cal_map = {int(r.id): float(r.canopy_pct) for r in cal_rows}
     xs, ys = [], []
