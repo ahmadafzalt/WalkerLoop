@@ -13,6 +13,8 @@ import shapely
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from . import config
+
 LOG = logging.getLogger("navigator.graph")
 
 NODE_SQL = "SELECT node_id, ST_X(geom) AS lon, ST_Y(geom) AS lat FROM nodes"
@@ -43,6 +45,26 @@ def orient(
     return coords if forward <= backward else coords[::-1]
 
 
+def edge_cells(
+    coords: list[tuple[float, float]], mx: float, my: float, size: float
+) -> tuple[tuple[int, int], ...]:
+    """Grid cells the line passes, one sample per `size` metres or less."""
+    cells: list[tuple[int, int]] = []
+    for (x0, y0), (x1, y1) in zip(coords, coords[1:]):
+        ax, ay, bx, by = x0 * mx, y0 * my, x1 * mx, y1 * my
+        n = max(1, math.ceil(math.hypot(bx - ax, by - ay) / size))
+        for i in range(n):
+            t = (i + 0.5) / n
+            cells.append((math.floor((ax + (bx - ax) * t) / size), math.floor((ay + (by - ay) * t) / size)))
+    return tuple(dict.fromkeys(cells))
+
+
+def metres_per_degree(lats: np.ndarray) -> tuple[float, float]:
+    """Local equirectangular scale (x, y) around the network's mean latitude."""
+    mean_lat = float(np.mean(lats)) if len(lats) else 43.45
+    return 111_320.0 * math.cos(math.radians(mean_lat)), 110_540.0
+
+
 class RouteGraph:
     """Undirected simple graph.
 
@@ -56,10 +78,7 @@ class RouteGraph:
         self.node_ids = node_ids
         self.lons = lons
         self.lats = lats
-        # Local equirectangular scale for nearest-node lookups (metres per degree).
-        mean_lat = float(np.mean(lats)) if len(lats) else 43.45
-        self._mx = 111_320.0 * math.cos(math.radians(mean_lat))
-        self._my = 110_540.0
+        self._mx, self._my = metres_per_degree(lats)
 
     # ------------------------------------------------------------------ load
 
@@ -78,6 +97,7 @@ class RouteGraph:
             (int(n), {"x": float(x), "y": float(y)}) for n, x, y in zip(node_ids, lons, lats)
         )
 
+        mx, my = metres_per_degree(lats)
         if len(edges):
             geoms = shapely.from_wkb(np.array([bytes(b) for b in edges["wkb"]], dtype=object))
             for row, geom in zip(edges.itertuples(index=False), geoms):
@@ -110,6 +130,7 @@ class RouteGraph:
                     crowd=float(row.crowd_index or 0.0),
                     ped=None if ped is None or pd.isna(ped) else float(ped),
                     coords=coords,  # always u -> v
+                    cells=edge_cells(coords, mx, my, config.RETRACE_CELL_M),
                 )
 
         # Bridges are edges whose removal disconnects the graph: driveways,

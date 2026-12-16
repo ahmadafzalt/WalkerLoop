@@ -1,4 +1,5 @@
-"""Loop generation: preference-weighted outbound path plus an edge-disjoint return."""
+"""Loop generation: preference-weighted outbound path plus an edge-disjoint return
+that is also steered away from running beside the way out."""
 
 from __future__ import annotations
 
@@ -201,6 +202,23 @@ def summarise(G: nx.Graph, *paths: list[int]) -> dict:
     }
 
 
+def corridor(H: nx.Graph, path: list[int]) -> set[tuple[int, int]]:
+    """Grid cells on and directly around a path (see config.RETRACE_CELL_M)."""
+    on_path = {c for a, b in path_edges(path) for c in H[a][b]["cells"]}
+    return {(x + dx, y + dy) for x, y in on_path for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+
+
+def make_return_cost_fn(cost: CostFn, beside: set[tuple[int, int]]) -> CostFn:
+    """`cost` plus RETRACE_PENALTY for every metre that lies in `beside`."""
+
+    def return_cost(u: int, v: int, d: dict) -> float:
+        cells = d["cells"]
+        share = sum(c in beside for c in cells) / len(cells)
+        return cost(u, v, d) + config.RETRACE_PENALTY * share * d["length"]
+
+    return return_cost
+
+
 def evaluate_candidates(
     reach: Reach,
     candidates: list[int],
@@ -213,11 +231,12 @@ def evaluate_candidates(
     """Close a loop through each turnaround, return the best (score, out, back).
 
     The outbound leg is the cheapest path already in `reach`; the return is a
-    fresh cheapest path that may not reuse any outbound edge. Each loop is
-    scored on two terms:
-      preference cost = (sum of weighted edge costs) / total length, exactly
-                        1.0 with all sliders at 0 and growing with every metre
-                        that lacks what the sliders ask for;
+    fresh cheapest path that may not reuse any outbound edge and pays extra for
+    running beside one (the opposite sidewalk). Each loop is scored on two terms:
+      preference cost = (sum of weighted edge costs) / total length: 1.0 plus
+                        a share for every metre that lacks what the sliders
+                        ask for and every metre that doubles back beside the
+                        way out;
       distance error  = DISTANCE_PENALTY * (|total - target| / target)^2,
                         quadratic so small misses are nearly free and large
                         ones decisive. Loops beyond max_distance_error are dropped.
@@ -228,9 +247,10 @@ def evaluate_candidates(
         out_path = reach.path_to(t)
         out_cost = reach.wcost[t]
         used = {frozenset(e) for e in path_edges(out_path)}
+        return_cost = make_return_cost_fn(cost, corridor(H, out_path))
         R = nx.subgraph_view(H, filter_edge=lambda a, b, _used=used: frozenset((a, b)) not in _used)
         try:
-            back_cost, back_path = nx.bidirectional_dijkstra(R, t, anchor, weight=cost)
+            back_cost, back_path = nx.bidirectional_dijkstra(R, t, anchor, weight=return_cost)
         except nx.NetworkXNoPath:
             continue
         total = 2 * stub_len + path_length(H, out_path) + path_length(H, back_path)

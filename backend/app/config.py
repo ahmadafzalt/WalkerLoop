@@ -23,6 +23,15 @@ CANOPY_FULL_SHADE = 0.8
 # Trail). Weighted 3x so that, at full sliders, a busy trail (+3) loses to a
 # quiet unshaded street (+2): asking to avoid crowds means it.
 CROWD_PENALTY = 3.0
+# Extra cost per metre where the way back runs beside the way out. The return
+# may never reuse an outbound edge, but OSM maps each sidewalk as its own edge,
+# so without this many loops come home along the opposite side of the street.
+# It is a cost, not a ban: a loop is still found where no other way back exists.
+RETRACE_PENALTY = 1.0
+# "Beside" = in the same or a neighbouring grid cell of this size, i.e. always
+# within 25 m and never beyond 50 m. Wide enough for both sidewalks of an
+# arterial, narrow enough that the next street over does not count.
+RETRACE_CELL_M = 25.0
 # Turnaround candidates are nodes whose outbound leg (the preference-weighted
 # path, measured in walking metres) falls in this band around target / 2.
 TURNAROUND_BAND = (0.75, 1.25)
