@@ -59,7 +59,8 @@ part, EPSG:26917). The weights stage assigns the `pedestrian / all / all_day`
 volume to every OSM edge within 25 m of a segment, which **overrides** the
 EcoCounter estimate on those edges (`edges.crowd_source = 'streetlight'`).
 `crowd_index` is then `pedestrian_volume / 600` clamped to 0–1, and the router
-multiplies edge cost by `1 + crowd_index × crowd_preference`.
+adds `3 × crowd_index × crowd_preference` (`CROWD_PENALTY` in
+`backend/app/config.py`) to the edge's cost per metre.
 
 The other slices are stored but not yet used; they are the hook for a
 time-of-day-aware "Avoid Crowds" (same `day_type` / `day_part` vocabulary as
