@@ -16,6 +16,7 @@
     "B08 nir",
     "SCL"
   ],
-  "index": "NDVI = (B08-B04)/(B08+B04), SCL-masked",
-  "fetched_at": "2026-09-27T18:09:03.653526+00:00"
+  "index": "NDVI = (B08-B04)/(B08+B04) on offset-corrected reflectance, SCL-masked",
+  "ndvi_version": 2,
+  "fetched_at": "2026-12-16T22:07:54.311891+00:00"
 }
