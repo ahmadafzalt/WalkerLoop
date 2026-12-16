@@ -362,6 +362,43 @@ def flatten_tag(v: object) -> str | None:
     return str(v)
 
 
+# Public Overpass servers. overpass-api.de is often at capacity and answers
+# 502/504; the mirrors serve the same OSM data. OVERPASS_URLS (comma-separated)
+# overrides the list, e.g. to point at a local instance.
+OVERPASS_URLS = [u.strip() for u in os.environ.get("OVERPASS_URLS", "").split(",") if u.strip()] or [
+    "https://overpass-api.de/api",
+    "https://overpass.kumi.systems/api",
+    "https://overpass.private.coffee/api",
+    "https://maps.mail.ru/osm/tools/overpass/api",
+]
+OVERPASS_ROUNDS = 6        # passes over the whole server list
+OVERPASS_BACKOFF_S = 30    # wait before the second pass, doubled for each later one
+OVERPASS_BACKOFF_MAX_S = 300
+
+
+def overpass_call(label: str, fn):
+    """Run an osmnx download, trying every Overpass server, with backoff between passes."""
+    from osmnx._errors import InsufficientResponseError, ResponseStatusCodeError
+
+    last: Exception | None = None
+    for rnd in range(OVERPASS_ROUNDS):
+        for url in OVERPASS_URLS:
+            ox.settings.overpass_url = url
+            # Only the main server publishes the /status slot endpoint osmnx polls.
+            ox.settings.overpass_rate_limit = "overpass-api.de" in url
+            try:
+                return fn()
+            # A broken mirror can answer 200 with an HTML error page: InsufficientResponseError.
+            except (ResponseStatusCodeError, InsufficientResponseError, requests.RequestException) as exc:
+                last = exc
+                LOG.warning("  %s via %s failed: %s", label, url, str(exc).splitlines()[0][:160])
+        if rnd < OVERPASS_ROUNDS - 1:
+            wait = min(OVERPASS_BACKOFF_MAX_S, OVERPASS_BACKOFF_S * 2**rnd)
+            LOG.info("  every Overpass server failed; trying again in %ds", wait)
+            time.sleep(wait)
+    raise RuntimeError(f"{label}: every Overpass server failed") from last
+
+
 def load_osm(engine: Engine) -> None:
     LOG.info("Stage 1: OSM walking network")
     ox.settings.use_cache = True
@@ -375,9 +412,9 @@ def load_osm(engine: Engine) -> None:
     # would lose each street and trail that crosses the Kitchener-Waterloo line
     # and leave two networks with no connection between them.
     LOG.info("  downloading %s", " + ".join(PLACES))
-    G = ox.graph_from_place(
+    G = overpass_call("OSM walking network", lambda: ox.graph_from_place(
         PLACES, network_type="walk", simplify=True, custom_filter=WALK_PLUS_TRAILS_FILTER,
-    )
+    ))
     G = ox.convert.to_undirected(G)
     LOG.info("  graph: %d nodes, %d edges", G.number_of_nodes(), G.number_of_edges())
 
@@ -492,7 +529,9 @@ def load_osm_canopy(engine: Engine) -> None:
     for place in PLACES:
         LOG.info("  downloading OSM land cover for %s", place)
         try:
-            frames.append(ox.features_from_place(place, tags=tags))
+            frames.append(overpass_call(
+                f"OSM land cover for {place}", lambda p=place: ox.features_from_place(p, tags=tags)
+            ))
         except Exception as exc:  # one city failing should not sink the other
             LOG.error("  OSM land cover for %s failed: %s", place, exc)
     if not frames:
@@ -640,7 +679,8 @@ def load_trails(layer: ArcGISLayer, source: str, engine: Engine, priority: bool)
         gdf["name"] = gdf[name_col].astype("string") if name_col else None
         gdf["surface"] = gdf[surface_col].astype("string") if surface_col else None
         gdf["winter_maintained"] = to_bool_series(gdf[winter_col]) if winter_col else None
-        flagged = to_bool_series(gdf[priority_col]).fillna(False).astype(bool) if priority_col else False
+        # eq(True): None -> False without pandas' deprecated object-dtype fillna downcast.
+        flagged = to_bool_series(gdf[priority_col]).eq(True) if priority_col else False
         gdf["priority"] = priority | flagged
         gdf["source"] = source
         n += write_gdf(gdf, "trails", engine, ["source", "name", "surface", "winter_maintained", "priority"])
