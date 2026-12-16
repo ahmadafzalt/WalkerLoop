@@ -17,15 +17,17 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(na
 LOG = logging.getLogger("navigator")
 
 
-def _load_graph(app: FastAPI) -> None:
+def _load_graph(app: FastAPI) -> bool:
+    """Load the graph from PostGIS. On failure the current graph stays in use."""
     try:
         graph = RouteGraph.load(app.state.engine)
-    except Exception as exc:  # database not ready or tables empty
+    except Exception as exc:  # database not ready or tables missing
         LOG.warning("graph load failed: %s", exc)
-        graph = None
-    if graph is not None and not graph.is_ready:
+        return False
+    if not graph.is_ready:
         LOG.warning("graph has no edges; run scripts/etl_pipeline.py then POST /api/graph/reload")
     app.state.graph = graph
+    return True
 
 
 @asynccontextmanager
@@ -96,9 +98,14 @@ async def reload_graph(request: Request) -> HealthResponse:
     if not lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Reload already in progress")
     try:
-        await run_in_threadpool(_load_graph, request.app)
+        loaded = await run_in_threadpool(_load_graph, request.app)
     finally:
         lock.release()
+    if not loaded:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not read the graph from the database; the previous graph (if any) is still in use.",
+        )
     return health(request)
 
 
