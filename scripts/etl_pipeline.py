@@ -33,7 +33,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import geopandas as gpd
-import networkx as nx
 import numpy as np
 import osmnx as ox
 import pandas as pd
@@ -62,9 +61,10 @@ PLACES = ["Kitchener, Ontario, Canada", "Waterloo, Ontario, Canada"]
 # Sturm: ~166 km) are tagged exactly that, mostly with foot=designated, so a
 # pedestrian graph without them has no trails to route onto. This is the walk
 # filter with "cycleway" removed from the exclusion list; foot=no still drops
-# bike-only cycle tracks.
+# bike-only cycle tracks. A custom filter replaces osmnx's default access
+# clause too, so access=private has to be excluded here.
 WALK_PLUS_TRAILS_FILTER = (
-    '["highway"]["area"!~"yes"]'
+    '["highway"]["area"!~"yes"]["access"!~"private"]'
     '["highway"!~"abandoned|bus_guideway|construction|motor|no|planned|platform|proposed|raceway|razed"]'
     '["foot"!~"no"]["service"!~"private"]["sidewalk"!~"separate"]'
 )
@@ -279,16 +279,21 @@ FALSY_TOKENS = {
 
 
 def to_bool_series(s: pd.Series) -> pd.Series:
-    """Loose text/number -> bool. Unknown-ish tokens become False, nulls stay None."""
+    """Loose text/number -> bool. Unknown-ish tokens become False, nulls stay None.
+
+    Phrases opening with "no" / "not" are negative as well: Waterloo's
+    CLEARED_BY says "No winter maintenance" on a third of its pathways.
+    """
 
     def conv(v):
-        if v is None or (isinstance(v, float) and np.isnan(v)):
+        if pd.isna(v):
             return None
         if isinstance(v, (bool, np.bool_)):
             return bool(v)
         if isinstance(v, (int, float, np.integer, np.floating)):
             return bool(v)
-        return str(v).strip().upper() not in FALSY_TOKENS
+        token = str(v).strip().upper()
+        return token not in FALSY_TOKENS and not token.startswith(("NO ", "NOT "))
 
     return s.map(conv).astype("object")
 
@@ -297,7 +302,7 @@ def norm_id_series(s: pd.Series) -> pd.Series:
     """Normalise join keys so 12, 12.0 and '12' all become '12'."""
 
     def conv(v):
-        if v is None or (isinstance(v, float) and np.isnan(v)):
+        if pd.isna(v):
             return None
         if isinstance(v, (int, np.integer)):
             return str(int(v))
@@ -365,15 +370,16 @@ def load_osm(engine: Engine) -> None:
     # footway=sidewalk separates sidewalks from real paths; surface is kept for later use.
     ox.settings.useful_tags_way = sorted(set(ox.settings.useful_tags_way) | {"footway", "surface"})
 
-    graphs = []
-    for place in PLACES:
-        LOG.info("  downloading %s", place)
-        graphs.append(ox.graph_from_place(
-            place, network_type="walk", simplify=True, custom_filter=WALK_PLUS_TRAILS_FILTER,
-        ))
-    G = nx.compose_all(graphs)
+    # One query over the union of both cities. osmnx drops every edge that leaves
+    # the requested boundary, so downloading the cities one by one and merging
+    # would lose each street and trail that crosses the Kitchener-Waterloo line
+    # and leave two networks with no connection between them.
+    LOG.info("  downloading %s", " + ".join(PLACES))
+    G = ox.graph_from_place(
+        PLACES, network_type="walk", simplify=True, custom_filter=WALK_PLUS_TRAILS_FILTER,
+    )
     G = ox.convert.to_undirected(G)
-    LOG.info("  merged graph: %d nodes, %d edges", G.number_of_nodes(), G.number_of_edges())
+    LOG.info("  graph: %d nodes, %d edges", G.number_of_nodes(), G.number_of_edges())
 
     nodes, edges = ox.graph_to_gdfs(G, nodes=True, edges=True, fill_edge_geometry=True)
 
@@ -491,7 +497,9 @@ def load_osm_canopy(engine: Engine) -> None:
             LOG.error("  OSM land cover for %s failed: %s", place, exc)
     if not frames:
         return
-    gdf = pd.concat(frames, ignore_index=True)
+    gdf = pd.concat(frames)
+    # A feature straddling the city line comes back for both cities.
+    gdf = gdf[~gdf.index.duplicated()].reset_index(drop=True)
     gdf = gpd.GeoDataFrame(gdf, geometry="geometry", crs=WGS84)
 
     # Proxies only stand in where nothing was measured.
@@ -521,7 +529,10 @@ def load_osm_canopy(engine: Engine) -> None:
                      len(rows), OSM_TREE_ROW_BUFFER_M, OSM_TREE_ROW_WEIGHT)
     if not out:
         return
-    allp = gpd.GeoDataFrame(pd.concat(out, ignore_index=True), geometry="geometry", crs=WGS84)
+    allp = pd.concat(out)
+    # One polygon tagged both natural=wood and landuse=forest is one osm_wood.
+    allp = allp[~allp.assign(_id=allp.index).duplicated(["_id", "source"])]
+    allp = gpd.GeoDataFrame(allp.reset_index(drop=True), geometry="geometry", crs=WGS84)
     allp["geometry"] = allp.geometry.make_valid()
     n = write_gdf(allp, "canopy", engine, ["source", "weight"])
     LOG.info("  osm land cover -> canopy: %d polygons", n)
@@ -918,6 +929,10 @@ def compute_weights(engine: Engine) -> None:
         ANALYZE edges_utm;
     """)
 
+    # init.sql only runs on a fresh volume; databases made before this column existed need it.
+    run_sql(engine, "ensure base_canopy_pct",
+            "ALTER TABLE edges ADD COLUMN IF NOT EXISTS base_canopy_pct DOUBLE PRECISION;")
+
     step("reset canopy", "canopy", "UPDATE edges SET canopy_pct = 0;")
     step("reset water", "water", "UPDATE edges SET water_proximity_m = NULL;")
     step("reset trails", "trails",
@@ -942,7 +957,9 @@ def compute_weights(engine: Engine) -> None:
     # corridor is 13-17 %. Covered area fraction per source (LiDAR, Regional
     # woodlands, OSM classes), each scaled by that source's measured canopy
     # density; the edge takes the best-supported source rather than a sum, so
-    # overlapping sources do not double count.
+    # overlapping sources do not double count. Within a source the covered area
+    # is capped at the corridor's own, because OSM polygons overlap each other
+    # (a wood mapped inside a forest).
     step("canopy_pct (polygons)", "canopy", """
         UPDATE edges e
            SET canopy_pct = LEAST(1.0, s.frac)
@@ -950,7 +967,8 @@ def compute_weights(engine: Engine) -> None:
               SELECT id, MAX(frac) AS frac
                 FROM (
                     SELECT eu.id,
-                           c.weight * SUM(ST_Area(ST_Intersection(eu.corridor, c.geom)))
+                           c.weight * LEAST(SUM(ST_Area(ST_Intersection(eu.corridor, c.geom))),
+                                            ST_Area(eu.corridor))
                              / NULLIF(ST_Area(eu.corridor), 0) AS frac
                       FROM edges_utm eu
                       JOIN canopy_parts c ON ST_Intersects(eu.corridor, c.geom)
@@ -980,28 +998,41 @@ def compute_weights(engine: Engine) -> None:
          WHERE s.id = e.id AND s.frac IS NOT NULL;
     """)
 
+    step("base_canopy_pct", "canopy", "UPDATE edges SET base_canopy_pct = canopy_pct;")
+
     # -- canopy: Sentinel-2 L2A NDVI (leaf-on), fitted to Kitchener LiDAR ----
     # Downloads a low-cloud T17TNJ scene on first run (Earth Search COGs).
     # Inside the LiDAR hull the 2019 polygons stay authoritative; elsewhere
     # sat_canopy_pct is max'd into canopy_pct so Waterloo streets get a
     # measured vegetation signal instead of tree-inventory-only shade.
-    if "sentinel" in stages:
-        run_sql(engine, "reset sentinel", """
-            UPDATE edges SET sat_ndvi = NULL, sat_canopy_pct = NULL, sat_scene_date = NULL;
-        """)
-        t0 = time.perf_counter()
+    if stages & {"canopy", "sentinel"}:
         try:
-            from fetch_sentinel import ensure_scene, sample_edges, sentinel_dir
+            import fetch_sentinel as sat
         except ImportError:
             import importlib.util
             spec = importlib.util.spec_from_file_location(
                 "fetch_sentinel", Path(__file__).resolve().parent / "fetch_sentinel.py"
             )
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            ensure_scene, sample_edges, sentinel_dir = mod.ensure_scene, mod.sample_edges, mod.sentinel_dir
-        tif = ensure_scene(sentinel_dir())
-        sample_edges(engine, tif)
+            sat = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sat)
+        t0 = time.perf_counter()
+        if "sentinel" in stages:
+            # The scene is optional: without it the water, trail and crowd
+            # stages below must still run.
+            try:
+                tif = sat.ensure_scene(sat.sentinel_dir())
+            except Exception as exc:
+                LOG.error("  sentinel scene unavailable, satellite canopy not updated: %s", exc)
+            else:
+                # Back to the pre-satellite canopy, or a rerun could only ever raise it.
+                run_sql(engine, "reset sentinel", """
+                    UPDATE edges
+                       SET sat_ndvi = NULL, sat_canopy_pct = NULL, sat_scene_date = NULL,
+                           canopy_pct = COALESCE(base_canopy_pct, canopy_pct);
+                """)
+                sat.sample_edges(engine, tif)
+        # Also after a canopy-only run, which has just overwritten canopy_pct.
+        sat.merge_canopy(engine)
         LOG.info("  %-32s %6.1fs", "sentinel NDVI -> edges", time.perf_counter() - t0)
 
     # -- water proximity -----------------------------------------------------
@@ -1193,6 +1224,8 @@ def compute_weights(engine: Engine) -> None:
         DROP TABLE IF EXISTS edge_trail_frac;
         DROP TABLE IF EXISTS canopy_parts;
         DROP TABLE IF EXISTS edges_utm;
+        DROP TABLE IF EXISTS edge_sat;
+        DROP TABLE IF EXISTS lidar_hull;
         ANALYZE edges;
     """)
 

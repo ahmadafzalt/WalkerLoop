@@ -11,7 +11,10 @@ The ETL writes (git-ignored rasters):
 - `leaf_on_metadata.json` — STAC id, date, cloud cover
 
 Acquisition is **Element 84 Earth Search** (`sentinel-2-c1-l2a` on AWS Open
-Data): bands B04 (red), B08 (NIR), SCL. No Copernicus login. The same scenes
+Data): bands B04 (red), B08 (NIR), SCL. The reflectance offset published with
+each band (−1000 DN) is applied before NDVI is computed; a cached raster written
+by code that did not do this is downloaded again automatically. No Copernicus
+login. The same scenes
 are on the [Copernicus Data Space](https://browser.dataspace.copernicus.eu)
 as Sentinel-2 L2A tile `T17TNJ`.
 

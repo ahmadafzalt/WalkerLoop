@@ -25,10 +25,15 @@ COLLECTION = "sentinel-2-c1-l2a"
 KW_BBOX = (-80.62, 43.36, -80.40, 43.55)
 # SCL classes treated as invalid for a vegetation index (ESA Scene Classification).
 SCL_MASK = {0, 1, 3, 8, 9, 10}  # nodata, saturated, cloud shadow, cloud, cirrus
+# Stored with the cached raster; bump when the NDVI computation changes so that
+# rasters written by older code are downloaded again.
+# 2: the band offset is applied (version 1 files carry no number).
+NDVI_VERSION = 2
 
 
 def sentinel_dir() -> Path:
-    return Path(os.environ.get("SENTINEL_DIR", "/app/data/sentinel"))
+    # `or`: .env.example ships SENTINEL_DIR empty, which would mean the cwd.
+    return Path(os.environ.get("SENTINEL_DIR") or "/app/data/sentinel")
 
 
 def search_leaf_on(max_cloud: float = 5.0) -> dict:
@@ -71,6 +76,31 @@ def _read_window(href: str, bbox_wgs84: tuple[float, float, float, float]):
         return data, transform, src.crs, src.dtypes[0]
 
 
+def band_offset(asset: dict) -> float:
+    """Additive offset of a reflectance band in DN units (normally -1000).
+
+    Collection 1 COGs hold reflectance * 10000 + 1000; the STAC item says so as
+    scale 0.0001 / offset -0.1. A constant scale cancels out of NDVI, an offset
+    does not: left in, it squeezes dense canopy from ~0.9 down to ~0.65.
+    """
+    bands = asset.get("raster:bands") or []
+    if not bands:
+        LOG.warning("  STAC asset has no raster:bands; assuming no reflectance offset")
+        return 0.0
+    return float(bands[0].get("offset") or 0.0) / float(bands[0].get("scale") or 1e-4)
+
+
+def compute_ndvi(
+    red: np.ndarray, nir: np.ndarray, masked: np.ndarray, red_offset: float, nir_offset: float
+) -> np.ndarray:
+    """NDVI from raw band DNs; NaN where nodata (DN 0) or `masked`."""
+    valid = (red > 0) & (nir > 0) & ~masked
+    # Very dark pixels can fall below zero once the offset is applied.
+    red_f = np.maximum(red.astype(np.float32) + red_offset, 1.0)
+    nir_f = np.maximum(nir.astype(np.float32) + nir_offset, 1.0)
+    return np.where(valid, (nir_f - red_f) / (nir_f + red_f), np.nan).astype(np.float32)
+
+
 def write_ndvi(item: dict, out_dir: Path) -> Path:
     """Clip red/NIR/SCL to KW, mask clouds, write a 10 m NDVI GeoTIFF."""
     import rasterio
@@ -91,14 +121,10 @@ def write_ndvi(item: dict, out_dir: Path) -> Path:
         dst_crs=crs,
         resampling=Resampling.nearest,
     )
-    # L2A optical COGs from Earth Search are reflectance * 10000.
-    red_f = red.astype(np.float32)
-    nir_f = nir.astype(np.float32)
-    valid = (red_f > 0) & (nir_f > 0) & ~np.isin(scl10, list(SCL_MASK))
-    ndvi = np.full(red.shape, np.nan, dtype=np.float32)
-    denom = nir_f + red_f
-    ok = valid & (denom > 0)
-    ndvi[ok] = (nir_f[ok] - red_f[ok]) / denom[ok]
+    ndvi = compute_ndvi(
+        red, nir, np.isin(scl10, list(SCL_MASK)),
+        band_offset(item["assets"]["red"]), band_offset(item["assets"]["nir"]),
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tif = out_dir / "leaf_on_ndvi.tif"
@@ -142,7 +168,8 @@ def write_ndvi(item: dict, out_dir: Path) -> Path:
         "mgrs_tile": props.get("grid:code") or props.get("s2:mgrs_tile"),
         "bbox_wgs84": list(KW_BBOX),
         "bands": ["B04 red", "B08 nir", "SCL"],
-        "index": "NDVI = (B08-B04)/(B08+B04), SCL-masked",
+        "index": "NDVI = (B08-B04)/(B08+B04) on offset-corrected reflectance, SCL-masked",
+        "ndvi_version": NDVI_VERSION,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
     (out_dir / "leaf_on_metadata.json").write_text(json.dumps(meta, indent=2))
@@ -150,15 +177,29 @@ def write_ndvi(item: dict, out_dir: Path) -> Path:
     return tif
 
 
+def read_meta(out_dir: Path) -> dict:
+    path = out_dir / "leaf_on_metadata.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
 def ensure_scene(out_dir: Path | None = None) -> Path:
     out_dir = out_dir or sentinel_dir()
     tif = out_dir / "leaf_on_ndvi.tif"
-    if tif.exists() and tif.stat().st_size > 1000:
+    cached = tif.exists() and tif.stat().st_size > 1000
+    if cached and read_meta(out_dir).get("ndvi_version") == NDVI_VERSION:
         LOG.info("  using cached %s", tif)
         return tif
-    item = search_leaf_on()
-    LOG.info("  scene %s cloud=%s", item["id"], item["properties"].get("eo:cloud_cover"))
-    return write_ndvi(item, out_dir)
+    if cached:
+        LOG.info("  cached %s was computed by older code; downloading again", tif)
+    try:
+        item = search_leaf_on()
+        LOG.info("  scene %s cloud=%s", item["id"], item["properties"].get("eo:cloud_cover"))
+        return write_ndvi(item, out_dir)
+    except Exception as exc:
+        if not cached:
+            raise
+        LOG.warning("  download failed (%s); using the older cached raster", exc)
+        return tif
 
 
 def sample_edges(engine, tif_path: Path) -> None:
@@ -246,9 +287,7 @@ def sample_edges(engine, tif_path: Path) -> None:
     import io
     from sqlalchemy import text as sql_text
 
-    meta_path = tif_path.parent / "leaf_on_metadata.json"
-    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-    scene_date = (meta.get("datetime") or "")[:10] or None
+    scene_date = (read_meta(tif_path.parent).get("datetime") or "")[:10] or None
 
     with engine.begin() as conn:
         conn.execute(sql_text("DROP TABLE IF EXISTS edge_sat"))
@@ -276,6 +315,16 @@ def sample_edges(engine, tif_path: Path) -> None:
               FROM edge_sat s
              WHERE s.id = e.id
         """), {"d": scene_date})
+
+
+def merge_canopy(engine) -> None:
+    """Raise canopy_pct to sat_canopy_pct on edges outside the LiDAR hull.
+
+    With no LiDAR loaded the hull is NULL and every edge counts as outside.
+    """
+    from sqlalchemy import text as sql_text
+
+    with engine.begin() as conn:
         # Canopy polygons are already 26917. Build the hull once; sample against
         # edges_utm (indexed, already metric) so we do not transform 100k edges.
         conn.execute(sql_text("""
@@ -291,7 +340,7 @@ def sample_edges(engine, tif_path: Path) -> None:
               FROM edges_utm eu, lidar_hull h
              WHERE eu.id = e.id
                AND e.sat_canopy_pct IS NOT NULL
-               AND NOT ST_Within(eu.geom, h.g)
+               AND (h.g IS NULL OR NOT ST_Within(eu.geom, h.g))
         """))
         n = conn.execute(sql_text("SELECT count(*) FROM edges WHERE sat_ndvi IS NOT NULL")).scalar()
         mean_w = conn.execute(sql_text("""

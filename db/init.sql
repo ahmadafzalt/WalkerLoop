@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS edges (
     surface            TEXT,
     -- fraction of the edge under tree canopy or within 8 m of a street tree, 0..1
     canopy_pct         DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (canopy_pct BETWEEN 0 AND 1),
+    -- canopy_pct before the satellite layer is merged in, so that layer can be
+    -- refreshed without keeping values from the previous scene
+    base_canopy_pct    DOUBLE PRECISION,
     -- metres to the nearest creek or water body; NULL when nothing within 500 m
     water_proximity_m  DOUBLE PRECISION,
     -- share of this edge within 20 m of a municipal/regional trail centreline.
