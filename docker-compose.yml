@@ -15,7 +15,9 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-navigator} -d ${POSTGRES_DB:-navigator}"]
+      # -h: while init.sql runs, Postgres listens on its unix socket only. Checking
+      # over TCP keeps the API and ETL from starting against that temporary server.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-navigator} -d ${POSTGRES_DB:-navigator}"]
       interval: 5s
       timeout: 5s
       retries: 30
