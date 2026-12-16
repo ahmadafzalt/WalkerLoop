@@ -12,3 +12,5 @@ data/streetlight/*
 data/sentinel/*
 !data/sentinel/README.md
 !data/sentinel/*metadata.json
+.DS_Store
+*.tsbuildinfo
